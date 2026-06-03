@@ -656,12 +656,12 @@ function openModal(id) {
     document.getElementById('fName').value = item.name || '';
     document.getElementById('fEmail').value = item.email || '';
     document.getElementById('fPhone').value = item.phone || '';
-    document.getElementById('fDate').value = item.date || '';
+    document.getElementById('fDate').value = toDateInputValue(item.date);
     document.getElementById('fService').value = item.service || 'NOIC';
     document.getElementById('fSource').value = item.source || 'form';
     document.getElementById('fStaff').value = item.staff || '';
-    document.getElementById('fCounselingDate').value = item.counselingDate || '';
-    document.getElementById('fMethodDate').value = item.methodDate || '';
+    document.getElementById('fCounselingDate').value = toDateInputValue(item.counselingDate);
+    document.getElementById('fMethodDate').value = toDateInputValue(item.methodDate);
     document.getElementById('fResult').value = item.result || '';
     document.getElementById('fMemo').value = item.memo || '';
     // 旧 status='result' のデータは、新ステータス（入会/未入会/検討中）に自動マップしてフォーム表示
@@ -674,12 +674,12 @@ function openModal(id) {
       name: item.name || '',
       email: item.email || '',
       phone: item.phone || '',
-      date: item.date || '',
+      date: toDateInputValue(item.date),
       service: item.service || 'NOIC',
       source: item.source || 'form',
       staff: item.staff || '',
-      counselingDate: item.counselingDate || '',
-      methodDate: item.methodDate || '',
+      counselingDate: toDateInputValue(item.counselingDate),
+      methodDate: toDateInputValue(item.methodDate),
       memo: item.memo || '',
       status: effectiveStatus(item) || 'new'
     };
@@ -865,13 +865,14 @@ function saveInquiry() {
         source: pick('source'),
         staff: pick('staff'),
         status: finalStatus,
-        counselingDate: pick('counselingDate'),
-        methodDate: pick('methodDate'),
+        counselingDate: toDateInputValue(pick('counselingDate')),
+        methodDate: toDateInputValue(pick('methodDate')),
         result: isResult ? finalStatus : (cloudLatest.result || ''),
         memo: pick('memo'),
         createdAt: cloudLatest.createdAt || optimisticItem.createdAt,
         updatedAt: new Date().toISOString()
       };
+      finalItem.date = toDateInputValue(finalItem.date);
       const idx2 = data.findIndex(d => d.id === id);
       if (idx2 >= 0) data[idx2] = finalItem;
       else data.push(finalItem);
@@ -945,6 +946,21 @@ function formatDate(str) {
   if (!str) return '';
   const d = new Date(str);
   return `${d.getMonth()+1}/${d.getDate()}`;
+}
+
+// <input type="date"> には 'yyyy-MM-dd' しか入らない。
+// クラウド（GAS）が日付を 'yyyy-MM-ddTHH:mm:ss.sssZ'（ISO・時差付き）で返すと
+// 入力欄にセットしても空になり、日付が「消えた」ように見える。さらに保存時に空で
+// 上書きされ実際に消失する。どんな形式でも端末ローカル時刻基準の 'yyyy-MM-dd' に正規化する。
+function toDateInputValue(v) {
+  if (!v) return '';
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) return v; // すでに正規形
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 function esc(str) {
