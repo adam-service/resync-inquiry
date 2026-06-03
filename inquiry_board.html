@@ -342,6 +342,9 @@ const API_URL_KEY = 'resync_inquiry_api_url';
 let API_URL = localStorage.getItem(API_URL_KEY) || 'https://script.google.com/macros/s/AKfycbxSNPDrOl2V7oA0ikWLeDLgxdzDdoL6MRykqSEm2EmSL_jwLIX-rFucIdJWAVTQvXXX/exec';
 let data = [];
 let currentView = 'kanban';
+// 保存処理中（クラウドへの書き込みが未確定）のアイテムID。
+// 裏で走る自動同期がクラウドの古い値で上書きし、入力したメモ・日付を巻き戻すのを防ぐ。
+let pendingSaveIds = new Set();
 
 const STAFF_MAP = {ito:'伊藤', kanno:'管野', kodaka:'小鷹', honbo:'本保'};
 const SERVICE_MAP = {NOIC:'NOIC', resync:'resync', ADEN:'ADEN', ADAM:'ADAM'};
@@ -419,6 +422,29 @@ function saveLocal() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
 }
 
+// クラウドから最新データを取得して返す（グローバル data は変更しない）。
+// 取得失敗時は例外を投げる。マージ用に副作用なしで使えるのが要点。
+async function fetchCloudData() {
+  const res = await fetch(API_URL + '?action=getAll');
+  const json = await res.json();
+  if (json.success) return json.data || [];
+  throw new Error(json.error || 'getAll に失敗しました');
+}
+
+// クラウド配列に対し、保存処理中（pendingSaveIds）のアイテムだけはローカル版を優先して差し込む。
+// これで「入力した直後に自動同期が走ってクラウドの古い値で巻き戻る」事故を防ぐ。
+function mergePending(cloud) {
+  if (!pendingSaveIds.size) return cloud;
+  const result = cloud.slice();
+  pendingSaveIds.forEach(id => {
+    const local = data.find(d => d.id === id);
+    if (!local) return;
+    const i = result.findIndex(d => d.id === id);
+    if (i >= 0) result[i] = local; else result.push(local);
+  });
+  return result;
+}
+
 async function syncFromCloud(opts = {}) {
   // opts.silent: trueなら失敗時にローカルdataを上書きしない（バックグラウンド更新用）。成功時はステータスを更新する。
   // opts.skipRender: trueならrender()をスキップ（モーダル表示中の再描画抑制）
@@ -426,15 +452,11 @@ async function syncFromCloud(opts = {}) {
   const skipRender = !!opts.skipRender;
   if (!silent) updateSyncStatus('syncing');
   try {
-    const res = await fetch(API_URL + '?action=getAll');
-    const json = await res.json();
-    if (json.success) {
-      data = json.data || [];
-      saveLocal();
-      updateSyncStatus('online');
-    } else {
-      throw new Error(json.error);
-    }
+    const cloud = await fetchCloudData();
+    // 保存中アイテムはローカル版を保持してから差し替え（未確定の入力を消さない）
+    data = mergePending(cloud);
+    saveLocal();
+    updateSyncStatus('online');
   } catch (e) {
     console.error('Sync error:', e);
     if (!silent) {
@@ -448,9 +470,11 @@ async function syncFromCloud(opts = {}) {
   return true;
 }
 
+// クラウドへ保存。成功時 true / 失敗時 false を返す（呼び出し側で pending 解除の判定に使う）。
 async function saveToCloud(item, action = 'save') {
-  if (!API_URL) { saveLocal(); return; }
+  if (!API_URL) { saveLocal(); return true; }
   updateSyncStatus('syncing');
+  let ok = false;
   try {
     const res = await fetch(API_URL, {
       method: 'POST',
@@ -460,6 +484,7 @@ async function saveToCloud(item, action = 'save') {
     const json = await res.json();
     if (json.success) {
       updateSyncStatus('online');
+      ok = true;
     } else {
       throw new Error(json.error);
     }
@@ -468,6 +493,7 @@ async function saveToCloud(item, action = 'save') {
     updateSyncStatus('offline');
   }
   saveLocal();
+  return ok;
 }
 
 function updateSyncStatus(state) {
@@ -801,6 +827,8 @@ function saveInquiry() {
   const idx = data.findIndex(d => d.id === id);
   if (idx >= 0) data[idx] = optimisticItem;
   else data.push(optimisticItem);
+  // このアイテムは保存確定まで「保護」する。裏の自動同期に巻き戻されない。
+  pendingSaveIds.add(id);
   saveLocal();
   modalOriginalSnapshot = null;
   render();
@@ -809,12 +837,15 @@ function saveInquiry() {
   // === ② バックグラウンド: 最新クラウドとマージしてから保存 ===
   // ユーザーが触っていないフィールドはクラウド最新値を採用、触ったフィールドはフォーム値を採用。
   // これで他端末で別フィールドが更新されていても消失しない。
+  // 重要: クラウド取得は fetchCloudData() でローカル変数に受け、グローバル data は上書きしない。
+  // （以前は syncFromCloud で data ごとクラウド値に差し替えており、入力直後のメモ・日付が消える窓があった）
   (async () => {
     try {
+      let cloudLatest = {};
       if (API_URL) {
-        await syncFromCloud({silent: true, skipRender: true});
+        const cloud = await fetchCloudData();
+        cloudLatest = cloud.find(d => d.id === id) || {};
       }
-      const cloudLatest = data.find(d => d.id === id) || {};
       const pick = k => {
         if (!snap) return formVals[k];
         const wasTouched = formVals[k] !== (snap[k] || '');
@@ -845,12 +876,15 @@ function saveInquiry() {
       if (idx2 >= 0) data[idx2] = finalItem;
       else data.push(finalItem);
       saveLocal();
-      saveToCloud(finalItem, 'save');
       render();
+      const ok = await saveToCloud(finalItem, 'save');
+      // 保存成功で初めて保護解除。失敗時は保護を維持し、入力が古いクラウド値で消されないようにする。
+      if (ok) pendingSaveIds.delete(id);
     } catch (e) {
       console.error('Background save error:', e);
       // エラー時もローカル楽観更新は維持。saveToCloud再試行のため最低限の保存だけ実行。
-      saveToCloud(optimisticItem, 'save');
+      const ok = await saveToCloud(optimisticItem, 'save');
+      if (ok) pendingSaveIds.delete(id);
     }
   })();
 }
